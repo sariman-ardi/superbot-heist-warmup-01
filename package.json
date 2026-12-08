@@ -1,0 +1,12 @@
+{
+  "name": "superbot-heist-warmup-01",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node main.ts",
+    "test:e2e": "node test/e2e.mjs"
+  }
+}

